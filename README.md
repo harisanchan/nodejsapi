@@ -35,6 +35,44 @@ Open http://localhost:3000
 | PUT    | `/v1/users/:id` | Update user        |
 | DELETE | `/v1/users/:id` | Delete user        |
 
+### Login (ported from `ndsc_hari/Login.aspx.cs`)
+
+| Method | Path                      | Auth            | Body / Description |
+|--------|---------------------------|-----------------|--------------------|
+| GET    | `/v1/auth/login-info`     | –               | Greeting, thought of the day, background image |
+| POST   | `/v1/auth/check-user`     | –               | `{ userId }` → user name and blocked status |
+| POST   | `/v1/auth/login`          | –               | `{ userId, password, financialYear? }` → user, allowed `companies`, `loginToken` (10 min) |
+| POST   | `/v1/auth/select-company` | Bearer `loginToken` | `{ companyCode, deviceId? }` → session `token`, `company`, `params`; writes a `USERLOGS` row |
+| GET    | `/v1/auth/me`             | Bearer `token`  | Current session claims |
+
+Flow: `login` → show the returned `companies` → `select-company` → send `Authorization: Bearer <token>` on later calls.
+### Employee Self Service (ported from `NDSCCentralESS/EmployeeSelfService1.aspx.cs`)
+
+| Method | Path              | Auth           | Description |
+|--------|-------------------|----------------|-------------|
+| GET    | `/v1/ess/getuser` | Bearer `token` | Logged-in employee's profile panel: name, photo, division, department, designation, passport/visa expiry, contract, dependents count, team size, direct/in-direct reporting managers, and messages/notifications/pending-task counts |
+| GET    | `/v1/ess/remunerations` | Bearer `token` | "Remunerations & Provisions": earnings/deductions (`EMPREM` + `EDMASTER`) with category/type/mode as words, `totalAmountFcy`, and leave info (last leave return, last ticket, last medical, previous leave balance) |
+| GET    | `/v1/ess/attendance-history/filters` | Bearer `token` | Search field options: months, years (2017 to next year), report types, defaults (current month, consolidated) |
+| GET    | `/v1/ess/attendance-history` | Bearer `token` | Query: `fromMonth`, `fromYear`, `toMonth`, `toYear` (default current month), `type` = `consolidated` (MATTEND monthly totals: present, absent, leaves, holidays, OT…) or `detail` (EMPATTVW day-by-day: attendance code/abbr, time in/out, grouped by month with present-day count) |
+| GET    | `/v1/ess/leave-history/filters` | Bearer `token` | Search field options: months, years (2017 to next year), defaults (current month) |
+| GET    | `/v1/ess/leave-history` | Bearer `token` | Query: `fromMonth`, `fromYear`, `toMonth`, `toYear` (default current month). Approved leaves (`LEAVEMAST.LVE_APPR = 'Yes'`) starting in the period: type, start/end, actual and approved return dates, leave days, delayed days |
+| GET    | `/v1/ess/pay-history/filters` | Bearer `token` | Search field options: months, years (2017 to next year), defaults (current month) |
+| GET    | `/v1/ess/pay-history` | Bearer `token` | Query: `fromMonth`, `fromYear`, `toMonth`, `toYear` (default current month). Paysheet per month: basic days/salary, normal & holiday OT (hours from previous month's attendance), allowances, bonuses, social security, other deductions, gross, total deductions, net pay, plus the individual `PAYD` `lines` |
+
+The employee is taken from the token (`emp_no` = `userId`, `comp_cd` = `companyCode`). Photo URLs are
+`Images/<IMAGEURL>`, or absolute when `IMAGE_BASE_URL` is set (e.g. `https://server/NDSC/Images`); `null` means no photo.
+
+After `LOGIN_MAX_ATTEMPTS` (default 5) wrong passwords the account is blocked (`PSSWRDMAIN.STATUS = 'B'`), as in the legacy page.
+
+Passwords in `PSSWRDMAIN.PSSWRD` use the legacy `DataAccessLayer.Encrypt()` format (AES-256-CBC, key/IV from
+PBKDF2-SHA1, UTF-16LE text, Base64). `src/utils/legacyCrypto.js` ports `encrypt()` and `decrypt()` with identical output.
+
+```bash
+curl -X POST http://localhost:3000/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"userId":"ADMIN","password":"secret","financialYear":2026}'
+```
+
 Example:
 
 ```bash
