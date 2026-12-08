@@ -9,6 +9,8 @@
 //   RetreivingGridView() + grvEarningDeduction_    -> GET /v1/ess/remunerations
 //   RowDataBound() ("Remunerations & Provisions")
 //   and the leave fields under that grid.
+//   Address Details (EmployeeDetails() fields,      -> GET /v1/ess/address
+//   btnAddressUpdate_Click)                         -> PUT /v1/ess/address
 //
 // The employee is the logged-in user: emp_no = token userId, comp_cd = token companyCode
 // (legacy: Session UserId / CompanyCode). All SQL uses bind variables.
@@ -32,6 +34,26 @@ function manager(row) {
     designation: str(row.DESG_DESC),
     photoUrl: photo(row.IMAGEURL),
   };
+}
+
+// "Reporting" panel: the direct (DIR_REP) and in-direct (INDIR_REP) reporting
+// managers, looked up among active employees of the same company. A code that
+// doesn't match an active employee gives null (legacy: blank name, "No Photo").
+async function loadReporting(dirRep, inDirRep, companyCode) {
+  const ids = [str(dirRep).trim(), str(inDirRep).trim()];
+  const rows = ids.some(Boolean)
+    ? (
+        await query(
+          `SELECT m.EMP_NO, m.EMP_NAME, m.IMAGEURL,
+                  (SELECT MAX(g.DESG_DESC) FROM DESG g WHERE g.DESG_CODE = m.DESG_CODE AND g.COMP_CD = m.COMP_CD) AS DESG_DESC
+             FROM EMPLOYEE m
+            WHERE m.EMP_NO IN (:dirRep, :inDirRep) AND m.RETIRED = 'No' AND m.COMP_CD = :companyCode`,
+          { dirRep: ids[0] || null, inDirRep: ids[1] || null, companyCode }
+        )
+      ).rows
+    : [];
+  const find = (id) => (id ? manager(rows.find((m) => str(m.EMP_NO).trim() === id)) : null);
+  return { direct: find(ids[0]), indirect: find(ids[1]) };
 }
 
 async function count(sql, binds) {
@@ -64,8 +86,7 @@ exports.getUser = async (req, res, next) => {
     }
     const e = emp.rows[0];
 
-    const reportingIds = [str(e.DIR_REP).trim(), str(e.INDIR_REP).trim()];
-    const [dependents, directReports, indirectReports, messages, notifications, pendingTasks, managers] =
+    const [dependents, directReports, indirectReports, messages, notifications, pendingTasks, reporting] =
       await Promise.all([
         count(`SELECT COUNT(*) AS CNT FROM DEPENDENT WHERE EMP_NO = :userId AND COMP_CD = :companyCode`, binds),
         count(`SELECT COUNT(*) AS CNT FROM EMPLOYEE WHERE DIR_REP = :userId AND COMP_CD = :companyCode`, binds),
@@ -85,18 +106,8 @@ exports.getUser = async (req, res, next) => {
             WHERE EMP_NO = :userId AND TTD_STATUS = 'Pending' AND COMP_CD = :companyCode`,
           binds
         ),
-        reportingIds.some(Boolean)
-          ? query(
-              `SELECT m.EMP_NO, m.EMP_NAME, m.IMAGEURL,
-                      (SELECT MAX(g.DESG_DESC) FROM DESG g WHERE g.DESG_CODE = m.DESG_CODE AND g.COMP_CD = m.COMP_CD) AS DESG_DESC
-                 FROM EMPLOYEE m
-                WHERE m.EMP_NO IN (:dirRep, :inDirRep) AND m.RETIRED = 'No' AND m.COMP_CD = :companyCode`,
-              { dirRep: reportingIds[0] || null, inDirRep: reportingIds[1] || null, companyCode }
-            ).then((r) => r.rows)
-          : [],
+        loadReporting(e.DIR_REP, e.INDIR_REP, companyCode),
       ]);
-
-    const findManager = (id) => (id ? manager(managers.find((m) => str(m.EMP_NO).trim() === id)) : null);
 
     res.json({
       success: true,
@@ -117,10 +128,7 @@ exports.getUser = async (req, res, next) => {
         dependentsCount: dependents,
         // Legacy "Team Size" = direct reports + indirect reports.
         teamSize: directReports + indirectReports,
-        reporting: {
-          direct: findManager(reportingIds[0]),
-          indirect: findManager(reportingIds[1]),
-        },
+        reporting,
         counts: {
           messages, // TaskMessage, Pending
           notifications, // TaskTeam, Pending
@@ -128,6 +136,24 @@ exports.getUser = async (req, res, next) => {
         },
       },
     });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// GET /v1/ess/reporting   (Bearer session token)
+// The "Reporting" panel on its own: { direct, indirect }, each
+// { empNo, name, designation, photoUrl } or null when not set.
+exports.getReporting = async (req, res, next) => {
+  try {
+    const { userId, companyCode } = req.user;
+    const { rows } = await query(
+      `SELECT DIR_REP, INDIR_REP FROM EMPLOYEE
+        WHERE EMP_NO = :userId AND RETIRED = 'No' AND COMP_CD = :companyCode`,
+      { userId, companyCode }
+    );
+    if (!rows.length) return res.status(404).json({ success: false, message: 'Employee not found' });
+    res.json({ success: true, data: await loadReporting(rows[0].DIR_REP, rows[0].INDIR_REP, companyCode) });
   } catch (err) {
     next(err);
   }
@@ -218,6 +244,145 @@ exports.getRemunerations = async (req, res, next) => {
       },
     });
   } catch (err) {
+    next(err);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Address Details ("Update Centre" -> Address Details)
+//   EmployeeDetails() loads the fields                -> GET /v1/ess/address
+//   btnAddressUpdate_Click saves them                  -> PUT /v1/ess/address
+// ---------------------------------------------------------------------------
+
+// API field -> EMPLOYEE column, with the max length used by the legacy form
+// (TextBox MaxLength; 100 where the form set none).
+const ADDRESS_FIELDS = {
+  residential: {
+    address: { column: 'RES_ADDR1', max: 250 },
+    phone: { column: 'RES_PHONE', max: 12 },
+    fax: { column: 'RES_FAX', max: 10 },
+    email: { column: 'RES_MAIL', max: 100, email: true },
+  },
+  permanent: {
+    address: { column: 'PER_ADDR1', max: 250 },
+    phone: { column: 'PER_PHONE', max: 12 },
+    fax: { column: 'PER_FAX', max: 10 },
+    email: { column: 'PER_MAIL', max: 100, email: true },
+  },
+  nextOfKin: {
+    name: { column: 'KIN_NAME', max: 100 },
+    address: { column: 'KIN_ADDR1', max: 250 },
+    phone: { column: 'KIN_PHONE', max: 12 },
+    fax: { column: 'KIN_FAX', max: 10 },
+    email: { column: 'KIN_MAIL', max: 100, email: true },
+  },
+};
+// Columns cleared when an address is saved, see updateAddress().
+const ADDRESS_EXTRA_LINES = {
+  RES_ADDR1: ['RES_ADDR2', 'RES_ADDR3'],
+  PER_ADDR1: ['PER_ADDR2', 'PER_ADDR3'],
+  KIN_ADDR1: ['KIN_ADDR2', 'KIN_ADDR3'],
+};
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+async function loadAddress(userId, companyCode) {
+  const { rows } = await query(
+    `SELECT RES_ADDR1, RES_ADDR2, RES_ADDR3, RES_PHONE, RES_FAX, RES_MAIL,
+            PER_ADDR1, PER_ADDR2, PER_ADDR3, PER_PHONE, PER_FAX, PER_MAIL,
+            KIN_NAME, KIN_ADDR1, KIN_ADDR2, KIN_ADDR3, KIN_PHONE, KIN_FAX, KIN_MAIL,
+            OFFC_MAIL
+       FROM EMPLOYEE
+      WHERE EMP_NO = :userId AND RETIRED = 'No' AND COMP_CD = :companyCode`,
+    { userId, companyCode }
+  );
+  if (!rows.length) return null;
+  const r = rows[0];
+  // Legacy shows the three address lines joined together.
+  const addr = (p) => `${str(r[`${p}1`])}${str(r[`${p}2`])}${str(r[`${p}3`])}`;
+  return {
+    residential: { address: addr('RES_ADDR'), phone: str(r.RES_PHONE), fax: str(r.RES_FAX), email: str(r.RES_MAIL) },
+    permanent: { address: addr('PER_ADDR'), phone: str(r.PER_PHONE), fax: str(r.PER_FAX), email: str(r.PER_MAIL) },
+    nextOfKin: {
+      name: str(r.KIN_NAME),
+      address: addr('KIN_ADDR'),
+      phone: str(r.KIN_PHONE),
+      fax: str(r.KIN_FAX),
+      email: str(r.KIN_MAIL),
+    },
+    // Shown on the legacy form, but its Update button never saved it.
+    officialEmail: str(r.OFFC_MAIL),
+  };
+}
+
+// GET /v1/ess/address   (Bearer session token)
+exports.getAddress = async (req, res, next) => {
+  try {
+    const data = await loadAddress(req.user.userId, req.user.companyCode);
+    if (!data) return res.status(404).json({ success: false, message: 'Employee not found' });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// PUT /v1/ess/address   (Bearer session token)
+// Body has the same shape as GET; only the fields sent are changed, e.g.
+//   { "residential": { "phone": "99887766" }, "nextOfKin": { "name": "..." } }
+// An empty string clears a field.
+exports.updateAddress = async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const sets = [];
+    const binds = {};
+    const errors = [];
+
+    for (const [group, fields] of Object.entries(ADDRESS_FIELDS)) {
+      const input = body[group];
+      if (input === undefined || input === null) continue;
+      if (typeof input !== 'object' || Array.isArray(input)) {
+        errors.push(`${group} must be an object`);
+        continue;
+      }
+      for (const [name, def] of Object.entries(fields)) {
+        if (input[name] === undefined) continue;
+        if (input[name] !== null && typeof input[name] !== 'string') {
+          errors.push(`${group}.${name} must be a string`);
+          continue;
+        }
+        const value = str(input[name]).trim();
+        if (value.length > def.max) errors.push(`${group}.${name} must be at most ${def.max} characters`);
+        if (def.email && value && !EMAIL_RE.test(value)) errors.push(`${group}.${name} is not a valid email`);
+        const bind = def.column.toLowerCase();
+        sets.push(`${def.column} = :${bind}`);
+        binds[bind] = value || null;
+        // Legacy loads ADDR1+ADDR2+ADDR3 but saves the whole text into ADDR1
+        // only, which left ADDR2/ADDR3 to be appended again on the next load.
+        // Clear them so the saved address reads back exactly as sent.
+        for (const extra of ADDRESS_EXTRA_LINES[def.column] || []) sets.push(`${extra} = NULL`);
+      }
+    }
+    if (errors.length) return res.status(400).json({ success: false, message: errors.join('; '), errors });
+    if (!sets.length) return res.status(400).json({ success: false, message: 'No address fields to update' });
+
+    const { userId, companyCode } = req.user;
+    // Legacy updated by EMP_NO only; this also limits it to the session's company.
+    const result = await query(
+      `UPDATE EMPLOYEE SET ${sets.join(', ')}
+        WHERE EMP_NO = :userId AND RETIRED = 'No' AND COMP_CD = :companyCode`,
+      { ...binds, userId, companyCode }
+    );
+    if (!result.rowsAffected) return res.status(404).json({ success: false, message: 'Employee not found' });
+
+    res.json({
+      success: true,
+      message: 'Address Details Updated Successfully',
+      data: await loadAddress(userId, companyCode),
+    });
+  } catch (err) {
+    // ORA-12899: value too large for column
+    if (err && err.errorNum === 12899) {
+      return res.status(400).json({ success: false, message: 'A value is too long for its field' });
+    }
     next(err);
   }
 };

@@ -61,4 +61,27 @@ async function query(sql, binds = {}, options = {}) {
   }
 }
 
-module.exports = { oracledb, dbConfig, testConnection, query };
+// Runs several statements as one transaction. `fn` receives `tx(sql, binds, options)`,
+// which executes on the same connection without auto-commit. Commits when `fn`
+// resolves, rolls back if it throws, and returns what `fn` returned.
+//   await withTransaction(async (tx) => {
+//     await tx(`INSERT ...`, {...});
+//     await tx(`UPDATE ...`, {...});
+//   });
+async function withTransaction(fn) {
+  const pool = await getPool();
+  const conn = await pool.getConnection();
+  try {
+    const tx = (sql, binds = {}, options = {}) => conn.execute(sql, binds, { autoCommit: false, ...options });
+    const result = await fn(tx);
+    await conn.commit();
+    return result;
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    throw err;
+  } finally {
+    await conn.close();
+  }
+}
+
+module.exports = { oracledb, dbConfig, testConnection, query, withTransaction };

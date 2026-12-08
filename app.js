@@ -16,7 +16,8 @@ const BASE_PATH = (process.env.BASE_PATH || '').replace(/\/+$/, '');
 
 app.set('trust proxy', true);
 app.use(cors());
-app.use(express.json());
+// Raised from the 100kb default: education certificates are uploaded as base64 JSON.
+app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 app.get(`${BASE_PATH}/`, (req, res) => {
